@@ -85,6 +85,12 @@ body {
     margin-bottom: 1.25rem;
     color: #f5ebe0;
 }
+.app-title h1 {
+    font-size: 3rem !important;
+    font-weight: 700 !important;
+    margin: 0 !important;
+    line-height: 1.2 !important;
+}
 .app-title::after {
     content: '';
     display: block;
@@ -246,6 +252,12 @@ body {
     font-weight: 600;
     color: #f48c06;
 }
+.results-title h2 {
+    font-size: 1.5rem !important;
+    font-weight: 600 !important;
+    margin: 0 !important;
+    line-height: 1.25 !important;
+}
 .results-table {
     width: 100%;
     border-collapse: collapse;
@@ -325,8 +337,8 @@ def index():
                 data = res.json()
 
             with results_panel:
-                with ui.element("div").classes("results-card"):
-                    ui.html('<h2 class="results-title">Results</h2>')
+                with ui.element("div").classes("results-card results-title"):
+                    ui.html('<h2>Results</h2>')
                     ui.html(f"""
                         <table class="results-table">
                             <tbody>
@@ -351,8 +363,8 @@ def index():
                 ui.html(f'<div class="error-box">Error: {exc}</div>')
 
     # ── UI tree ──
-    with ui.element("div").classes("shell"):
-        ui.html('<h1 class="app-title">NBA Challenge Calculator</h1>')
+    with ui.element("div").classes("shell app-title"):
+        ui.html('<h1>NBA Challenge Calculator</h1>')
 
         with ui.element("div").classes("layout"):
             # ── Left: Form ──
