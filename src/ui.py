@@ -7,6 +7,7 @@ Run:
 """
 
 from pathlib import Path
+import asyncio
 import sys
 import html
 import httpx
@@ -16,7 +17,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from nicegui import ui
+from nicegui import background_tasks, ui
 
 API_URL = "http://localhost:8000"
 
@@ -126,7 +127,8 @@ body::after {
     padding: clamp(0.9rem, 3vh, 2.5rem) clamp(1rem, 2.5vw, 2rem) clamp(0.6rem, 2vh, 1.5rem);
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    /* Top-aligned so the header and tabs stay put when switching tabs of different heights. */
+    justify-content: flex-start;
     gap: clamp(0.8rem, 2.6vh, 2rem);
 }
 
@@ -190,7 +192,6 @@ body::after {
 @media (max-width: 1099px) {
     .layout { grid-template-columns: 1fr 1fr; }
     .layout > .right-panel { grid-column: 1 / -1; }
-    .page { justify-content: flex-start; }
 }
 @media (max-width: 720px) {
     .layout { grid-template-columns: 1fr; }
@@ -676,6 +677,62 @@ body::after {
 }
 .q-item--active { color: var(--orange-2) !important; background: rgba(242,106,27,0.12) !important; }
 .q-item:hover { background: rgba(242,106,27,0.16) !important; }
+
+/* ── View tabs (Calculator / Heatmap) ── */
+.view-tabs {
+    align-self: center;
+    width: fit-content;
+    background: var(--field);
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    padding: 3px;
+}
+.view-tabs .q-tabs__content { gap: 3px; }
+.view-tabs .q-tab {
+    border-radius: 9px;
+    min-height: 36px;
+    padding: 0 1.1rem;
+    color: var(--muted) !important;
+    font-family: var(--display);
+    letter-spacing: 0.06em;
+}
+.view-tabs .q-tab__label { font-size: 1.05rem; font-weight: 700; text-transform: uppercase; }
+.view-tabs .q-tab__icon { font-size: 18px; }
+.view-tabs .q-tab--active {
+    color: #fff !important;
+    background: linear-gradient(135deg, var(--orange), var(--orange-2));
+    box-shadow: 0 6px 16px -6px rgba(242,106,27,0.9);
+}
+.view-tabs .q-tab__indicator { display: none; }
+.view-panels, .view-panels .q-panel, .view-panels .q-tab-panel {
+    background: transparent !important;
+    padding: 0 !important;
+    overflow: visible !important;
+}
+/* Tab panels are flex columns that shrink children to content width. */
+.view-panels .q-tab-panel > * { width: 100%; }
+
+/* ── Heatmap tab ── */
+.heat-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 340px) minmax(0, 1fr);
+    gap: clamp(0.9rem, 1.6vw, 1.5rem);
+    align-items: stretch;
+}
+@media (max-width: 899px) {
+    .heat-layout { grid-template-columns: 1fr; }
+}
+.heat-title {
+    font-family: var(--display);
+    font-size: 1.2rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text);
+}
+.heat-chart { width: 100%; height: clamp(380px, 56vh, 560px); }
+.heat-note { font-size: 0.78rem; color: var(--dim); line-height: 1.45; }
+.heat-note b { color: var(--muted); font-weight: 600; }
 """
 
 
@@ -831,6 +888,224 @@ def _field_label(text: str) -> None:
     ui.html(f'<span class="field-label">{text}</span>', sanitize=False)
 
 
+# ── Heatmap tab ─────────────────────────────────────────────────────────────────
+# Bright = low breakeven (challenge freely), dark = high breakeven (hold it).
+HEATMAP_COLORS = ["#fff1de", "#ffb15c", "#f26a1b", "#a6400a", "#3a1a0a"]
+QUARTER_COLUMNS = 16  # 720s per quarter / 45s per column
+
+HEATMAP_TOOLTIP_JS = (
+    "p => `<b>${p.data.clock}</b> · ${p.data.ylab}<br>Breakeven confidence: <b>${"
+    "p.data.raw >= 100 ? 'never worth it' : Math.round(p.data.raw) + '%'}</b>`"
+)
+
+
+def _game_clock(gt: float) -> str:
+    """Seconds elapsed in regulation -> 'Q3 7:45' (time remaining in the quarter)."""
+    gt = int(gt)
+    left = 720 - gt % 720
+    return f"Q{gt // 720 + 1} {left // 60}:{left % 60:02d}"
+
+
+def _fmt_margin(v: float) -> str:
+    return "0" if v == 0 else f"{int(v):+d}"
+
+
+def _heatmap_panel() -> None:
+    """Breakeven-confidence heatmap: game time on x, score margin or spread on y."""
+    state = {"ct": "noand1", "remaining": 1, "y_axis": "margin", "spread": 0, "margin": 0}
+    pending = {"n": 0}
+
+    with ui.element("div").classes("heat-layout"):
+
+        # ── Controls ──
+        with ui.element("div").classes("card"):
+            ui.html(_card_head("tune", "Heatmap Setup",
+                               "Everything is from your team's perspective"), sanitize=False)
+            with ui.element("div").classes("form-col"):
+                with ui.element("div").classes("field"):
+                    _field_label("Challenge Type")
+                    ct_select = ui.select(
+                        options={k: CHALLENGE_LABELS[k] for k in CHALLENGE_TYPES},
+                        value=state["ct"],
+                        on_change=lambda e: _set(ct=e.value),
+                    ).classes("dark-input")
+                    with ct_select.add_slot("prepend"):
+                        ui.icon("gavel")
+
+                with ui.element("div").classes("field"):
+                    _field_label("Challenges Remaining")
+                    ui.toggle({1: "1 left", 2: "2 left"}, value=1,
+                              on_change=lambda e: _set(remaining=e.value)
+                              ).props("spread no-caps unelevated").classes("period-toggle")
+
+                with ui.element("div").classes("field"):
+                    _field_label("Y-Axis")
+                    ui.toggle({"margin": "Score margin", "spread": "Spread"}, value="margin",
+                              on_change=lambda e: _on_axis(e.value)
+                              ).props("spread no-caps unelevated").classes("period-toggle")
+
+                ui.element("div").classes("divider")
+
+                # The variable not on the y-axis is held at this value.
+                with ui.element("div") as spread_box:
+                    _signed_slider(
+                        "Pregame Spread", -15, 15, 1, 0,
+                        fmt=_fmt_spread, describe=_describe_spread,
+                        left="Underdog", right="Favored",
+                        on_change=lambda v: _set(spread=v), invert=True,
+                    )
+                with ui.element("div") as margin_box:
+                    _signed_slider(
+                        "Score Margin", -20, 20, 1, 0,
+                        fmt=_fmt_margin, describe=_describe_margin,
+                        left="Trailing", right="Leading",
+                        on_change=lambda v: _set(margin=v),
+                    )
+                margin_box.set_visibility(False)
+
+                ui.html(
+                    '<div class="heat-note"><b>How to read it:</b> each cell is the confidence '
+                    "you'd need that the call gets overturned before using a challenge. "
+                    "Brighter means easier to justify; the darkest cells are never worth it.<br><br>"
+                    "<b>Blank cells:</b> states the simulation rarely reached (fewer than 50 games), "
+                    "and quarter boundaries, where possession resets.</div>",
+                    sanitize=False,
+                )
+
+        # ── Chart ──
+        with ui.element("div").classes("card"):
+            title = ui.label("").classes("heat-title")
+            error_box = ui.html("", sanitize=False)
+            error_box.set_visibility(False)
+            chart = ui.echart({
+                "backgroundColor": "transparent",
+                "textStyle": {"fontFamily": "Inter, system-ui, sans-serif", "color": "#b8977a"},
+                "grid": {"left": 70, "right": 16, "top": 12, "bottom": 96},
+                "tooltip": {
+                    "backgroundColor": "#24170f",
+                    "borderColor": "rgba(255,170,110,0.22)",
+                    "textStyle": {"color": "#f7ede2", "fontSize": 13},
+                    ":formatter": HEATMAP_TOOLTIP_JS,
+                },
+                "xAxis": {
+                    "type": "category", "data": [],
+                    "name": "Game clock", "nameLocation": "middle", "nameGap": 30,
+                    "axisTick": {"show": False},
+                    "axisLine": {"lineStyle": {"color": "rgba(255,170,110,0.22)"}},
+                    "axisLabel": {"color": "#b8977a", "interval": QUARTER_COLUMNS - 1,
+                                  ":formatter": "v => v.split(' ')[0]"},
+                },
+                "yAxis": {
+                    "type": "category", "data": [],
+                    "nameLocation": "middle", "nameGap": 46,
+                    "axisTick": {"show": False},
+                    "axisLine": {"show": False},
+                    "axisLabel": {"color": "#b8977a", "interval": 4},
+                },
+                "visualMap": {
+                    "min": 0, "max": 100, "calculable": False,
+                    "orient": "horizontal", "left": "center", "bottom": 0,
+                    "itemWidth": 12, "itemHeight": 240,
+                    "text": ["100%+ · hold", "challenge · 0%"],
+                    "textStyle": {"color": "#b8977a"},
+                    "inRange": {"color": HEATMAP_COLORS},
+                },
+                "series": [{
+                    "type": "heatmap", "data": [], "progressive": 0,
+                    "itemStyle": {"borderWidth": 0},
+                    "emphasis": {"itemStyle": {"borderColor": "#fff", "borderWidth": 1.5}},
+                }],
+            }).classes("heat-chart")
+
+    def _set(**changes) -> None:
+        state.update(changes)
+        background_tasks.create(_refresh())
+
+    def _on_axis(axis: str) -> None:
+        # Show the slider for whichever variable is held fixed.
+        spread_box.set_visibility(axis == "margin")
+        margin_box.set_visibility(axis == "spread")
+        _set(y_axis=axis)
+
+    def _show_error(title_text: str, body: str) -> None:
+        esc = html.escape
+        error_box.set_content(
+            '<div class="error-box">'
+            '<i class="q-icon notranslate material-icons err-icon">error_outline</i>'
+            f"<div><strong>{esc(title_text)}</strong><div>{esc(body)}</div></div></div>"
+        )
+        error_box.set_visibility(True)
+        chart.set_visibility(False)
+
+    async def _refresh() -> None:
+        # Debounce: slider drags fire many changes; only the last one fetches.
+        pending["n"] += 1
+        ticket = pending["n"]
+        await asyncio.sleep(0.15)
+        if ticket != pending["n"]:
+            return
+
+        y_is_margin = state["y_axis"] == "margin"
+        params = {
+            "challenge_type": state["ct"],
+            "challenges_remaining": state["remaining"],
+            "y_axis": state["y_axis"],
+            "fixed": state["spread"] if y_is_margin else state["margin"],
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                res = await client.get(f"{API_URL}/heatmap", params=params, timeout=15)
+                res.raise_for_status()
+                data = res.json()
+        except httpx.RequestError:
+            _show_error("Can't reach the calculator API",
+                        "Make sure the API server is running (uvicorn src.main:app --port 8000).")
+            return
+        except httpx.HTTPStatusError as exc:
+            _show_error("Heatmap request failed", f"API returned HTTP {exc.response.status_code}.")
+            return
+        if ticket != pending["n"]:
+            return  # a newer request was started while this one was in flight
+
+        clocks = [_game_clock(g) for g in data["x"]]
+        if y_is_margin:
+            y_labels = [_fmt_margin(v) for v in data["y"]]
+            y_desc = [_describe_margin(v) for v in data["y"]]
+            y_name = "Score margin"
+            held = f"Spread {_fmt_spread(state['spread'])}"
+        else:
+            y_labels = ["PK" if v == 0 else f"{v:+d}" for v in data["y"]]
+            y_desc = [_describe_spread(v) for v in data["y"]]
+            y_name = "Pregame spread"
+            held = f"Margin {_fmt_margin(state['margin'])}"
+
+        cap = data["cap"]
+        points = [
+            {"value": [j, i, min(v, cap)], "raw": v, "clock": clocks[j], "ylab": y_desc[i]}
+            for i, row in enumerate(data["z"])
+            for j, v in enumerate(row)
+            if v is not None
+        ]
+
+        opts = chart.options
+        opts["xAxis"]["data"] = clocks
+        opts["yAxis"]["data"] = y_labels
+        opts["yAxis"]["name"] = y_name
+        # Good-for-you on top: leading margins, and favored (negative) spreads.
+        opts["yAxis"]["inverse"] = not y_is_margin
+        opts["series"][0]["data"] = points
+        chart.update()
+
+        remaining = state["remaining"]
+        title.set_text(
+            f"{CHALLENGE_LABELS[state['ct']]} · {remaining} challenge{'s' if remaining > 1 else ''} left · {held}"
+        )
+        error_box.set_visibility(False)
+        chart.set_visibility(True)
+
+    ui.timer(0.1, lambda: background_tasks.create(_refresh()), once=True)
+
+
 # ── Build the page ──────────────────────────────────────────────────────────────
 @ui.page("/")
 def index():
@@ -953,121 +1228,131 @@ def index():
             </div>
         """, sanitize=False)
 
-        with ui.element("div").classes("layout"):
+        # View tabs: the calculator, and heatmaps of breakeven confidence
+        with ui.tabs().props("no-caps dense inline-label").classes("view-tabs") as tabs:
+            calc_tab = ui.tab("calculator", label="Calculator", icon="bolt")
+            heat_tab = ui.tab("heatmap", label="Heatmap", icon="grid_on")
 
-            # ── Column 1: situation ──
-            with ui.element("div").classes("card"):
-                ui.html(_card_head("sports_basketball", "Game Situation",
-                                   "Everything is from your team's perspective"), sanitize=False)
+        with ui.tab_panels(tabs, value=calc_tab, animated=False).classes("view-panels"):
+            with ui.tab_panel(calc_tab):
+                with ui.element("div").classes("layout"):
 
-                with ui.element("div").classes("form-col"):
-                    # Spread
-                    _signed_slider(
-                        "Pregame Spread", -15, 15, 0.5, 0.0,
-                        fmt=_fmt_spread, describe=_describe_spread,
-                        left="Underdog", right="Favored",
-                        on_change=lambda v: spread.update({"value": v}), invert=True,
-                    )
+                    # ── Column 1: situation ──
+                    with ui.element("div").classes("card"):
+                        ui.html(_card_head("sports_basketball", "Game Situation",
+                                           "Everything is from your team's perspective"), sanitize=False)
 
-                    # Score margin
-                    _signed_slider(
-                        "Score Margin", -20, 20, 1, 0,
-                        fmt=lambda v: "0" if v == 0 else f"{int(v):+d}", describe=_describe_margin,
-                        left="Trailing", right="Leading",
-                        on_change=lambda v: score_margin.update({"value": v}),
-                    )
+                        with ui.element("div").classes("form-col"):
+                            # Spread
+                            _signed_slider(
+                                "Pregame Spread", -15, 15, 0.5, 0.0,
+                                fmt=_fmt_spread, describe=_describe_spread,
+                                left="Underdog", right="Favored",
+                                on_change=lambda v: spread.update({"value": v}), invert=True,
+                            )
 
-                    ui.element("div").classes("divider")
+                            # Score margin
+                            _signed_slider(
+                                "Score Margin", -20, 20, 1, 0,
+                                fmt=lambda v: "0" if v == 0 else f"{int(v):+d}", describe=_describe_margin,
+                                left="Trailing", right="Leading",
+                                on_change=lambda v: score_margin.update({"value": v}),
+                            )
 
-                    # Challenge Type
-                    with ui.element("div").classes("field"):
-                        _field_label("Challenge Type")
-                        challenge_select = ui.select(
-                            options={k: CHALLENGE_LABELS[k] for k in CHALLENGE_TYPES},
-                            value=CHALLENGE_TYPES[0],
-                        ).classes("dark-input")
-                        with challenge_select.add_slot("prepend"):
-                            ui.icon("gavel")
-                        challenge_select.on(
-                            "update:model-value",
-                            lambda e: challenge_type.update({"value": challenge_select.value}),
-                        )
+                            ui.element("div").classes("divider")
 
-            # ── Column 2: game clock + submit ──
-            with ui.element("div").classes("card"):
-                ui.html(_card_head("timer", "Game Clock", "Quarter and time remaining"),
-                        sanitize=False)
+                            # Challenge Type
+                            with ui.element("div").classes("field"):
+                                _field_label("Challenge Type")
+                                challenge_select = ui.select(
+                                    options={k: CHALLENGE_LABELS[k] for k in CHALLENGE_TYPES},
+                                    value=CHALLENGE_TYPES[0],
+                                ).classes("dark-input")
+                                with challenge_select.add_slot("prepend"):
+                                    ui.icon("gavel")
+                                challenge_select.on(
+                                    "update:model-value",
+                                    lambda e: challenge_type.update({"value": challenge_select.value}),
+                                )
 
-                with ui.element("div").classes("form-col"):
-                    period_toggle = ui.toggle(
-                        {1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4", OT_KEY: "OT"}, value=1,
-                    ).props("spread no-caps unelevated").classes("period-toggle")
+                    # ── Column 2: game clock + submit ──
+                    with ui.element("div").classes("card"):
+                        ui.html(_card_head("timer", "Game Clock", "Quarter and time remaining"),
+                                sanitize=False)
 
-                    with ui.element("div").classes("scoreboard"):
-                        clock_period = ui.label("Q1").classes("sb-period")
-                        clock_time = ui.label("12:00").classes("sb-time")
-                        ui.label("remaining").classes("sb-sub")
+                        with ui.element("div").classes("form-col"):
+                            period_toggle = ui.toggle(
+                                {1: "Q1", 2: "Q2", 3: "Q3", 4: "Q4", OT_KEY: "OT"}, value=1,
+                            ).props("spread no-caps unelevated").classes("period-toggle")
 
-                    with ui.element("div").classes("field"):
-                        clock_slider = ui.slider(min=0, max=720, step=1, value=720).props(
-                            "reverse markers=60 track-size=6px thumb-size=20px color=orange"
-                        ).classes("clock-slider")
+                            with ui.element("div").classes("scoreboard"):
+                                clock_period = ui.label("Q1").classes("sb-period")
+                                clock_time = ui.label("12:00").classes("sb-time")
+                                ui.label("remaining").classes("sb-sub")
 
-                        with ui.element("div").classes("slider-ends"):
-                            clock_start_lbl = ui.label("12:00 · start of quarter")
-                            ui.label("0:00 · end of period")
+                            with ui.element("div").classes("field"):
+                                clock_slider = ui.slider(min=0, max=720, step=1, value=720).props(
+                                    "reverse markers=60 track-size=6px thumb-size=20px color=orange"
+                                ).classes("clock-slider")
 
-                    with ui.element("div").classes("nudges"):
-                        for delta, text in ((-60, "−1:00"), (-10, "−10s"), (-1, "−1s"),
-                                            (1, "+1s"), (10, "+10s"), (60, "+1:00")):
-                            ui.button(
-                                text, color=None,
-                                on_click=lambda d=delta: clock_slider.set_value(
-                                    max(0, min(clock_max["value"], int(clock_slider.value) + d))
-                                ),
-                            ).props("flat dense no-caps").classes("nudge-chip")
+                                with ui.element("div").classes("slider-ends"):
+                                    clock_start_lbl = ui.label("12:00 · start of quarter")
+                                    ui.label("0:00 · end of period")
 
-                    clock_max = {"value": 720}
+                            with ui.element("div").classes("nudges"):
+                                for delta, text in ((-60, "−1:00"), (-10, "−10s"), (-1, "−1s"),
+                                                    (1, "+1s"), (10, "+10s"), (60, "+1:00")):
+                                    ui.button(
+                                        text, color=None,
+                                        on_click=lambda d=delta: clock_slider.set_value(
+                                            max(0, min(clock_max["value"], int(clock_slider.value) + d))
+                                        ),
+                                    ).props("flat dense no-caps").classes("nudge-chip")
 
-                    def _on_clock(e):
-                        remaining = int(e.value)
-                        minute.update({"value": remaining // 60})
-                        second.update({"value": remaining % 60})
-                        clock_time.set_text(f"{remaining // 60}:{remaining % 60:02d}")
+                            clock_max = {"value": 720}
 
-                    def _on_period(e):
-                        is_ot = e.value == OT_KEY
-                        # OT is sent to the API as the 4th quarter (period 4) with
-                        # the same time remaining; it just has a 5:00 clock.
-                        period.update({"value": 4 if is_ot else e.value})
-                        clock_period.set_text("OT" if is_ot else f"Q{e.value}")
-                        new_max = OT_SECONDS if is_ot else 720
-                        clock_max["value"] = new_max
-                        clock_slider._props["max"] = new_max
-                        clock_slider.update()
-                        clock_start_lbl.set_text(
-                            "5:00 · start of OT" if is_ot else "12:00 · start of quarter"
-                        )
-                        if clock_slider.value > new_max:
-                            clock_slider.set_value(new_max)
+                            def _on_clock(e):
+                                remaining = int(e.value)
+                                minute.update({"value": remaining // 60})
+                                second.update({"value": remaining % 60})
+                                clock_time.set_text(f"{remaining // 60}:{remaining % 60:02d}")
 
-                    clock_slider.on_value_change(_on_clock)
-                    period_toggle.on_value_change(_on_period)
+                            def _on_period(e):
+                                is_ot = e.value == OT_KEY
+                                # OT is sent to the API as the 4th quarter (period 4) with
+                                # the same time remaining; it just has a 5:00 clock.
+                                period.update({"value": 4 if is_ot else e.value})
+                                clock_period.set_text("OT" if is_ot else f"Q{e.value}")
+                                new_max = OT_SECONDS if is_ot else 720
+                                clock_max["value"] = new_max
+                                clock_slider._props["max"] = new_max
+                                clock_slider.update()
+                                clock_start_lbl.set_text(
+                                    "5:00 · start of OT" if is_ot else "12:00 · start of quarter"
+                                )
+                                if clock_slider.value > new_max:
+                                    clock_slider.set_value(new_max)
 
-                    # Submit
-                    submit_btn = ui.button("Get Challenge Value", icon="bolt", color=None,
-                                           on_click=compute).props("unelevated").classes("submit-btn")
+                            clock_slider.on_value_change(_on_clock)
+                            period_toggle.on_value_change(_on_period)
 
-            # ── Column 3: results ──
-            results_panel = ui.element("div").classes("right-panel")
-            with results_panel:
-                ui.html("""
-                    <div class="placeholder">
-                        <div class="ball"></div>
-                        <div class="ph-title">Awaiting Game State</div>
-                        <div class="ph-sub">Set the situation and clock, then hit Get Challenge Value</div>
-                    </div>
-                """, sanitize=False)
+                            # Submit
+                            submit_btn = ui.button("Get Challenge Value", icon="bolt", color=None,
+                                                   on_click=compute).props("unelevated").classes("submit-btn")
+
+                    # ── Column 3: results ──
+                    results_panel = ui.element("div").classes("right-panel")
+                    with results_panel:
+                        ui.html("""
+                            <div class="placeholder">
+                                <div class="ball"></div>
+                                <div class="ph-title">Awaiting Game State</div>
+                                <div class="ph-sub">Set the situation and clock, then hit Get Challenge Value</div>
+                            </div>
+                        """, sanitize=False)
+
+            with ui.tab_panel(heat_tab):
+                _heatmap_panel()
 
         ui.html('<div class="foot">Values from simulated win-probability model · results are estimates</div>',
                 sanitize=False)
